@@ -26,14 +26,16 @@ public static class FileNameHelper
     {
         var translit = Transliterate(title);
         var ascii = new string(translit
-            .Where(c => c < 128 && (char.IsLetterOrDigit(c) || c == ' '))
+            .Where(c => c < 128 && (char.IsLetterOrDigit(c) || c == ' ' || c == '_'))
             .ToArray());
 
-        ascii = ascii.Trim('_');
         ascii = Regex.Replace(ascii, "_{2,}", "_");
 
         if (ascii.Length > 80)
             ascii = ascii.Substring(0, 80);
+
+        // Trim after truncation, so a cut right after a word does not leave a dangling '_'.
+        ascii = ascii.Trim('_');
 
         if (string.IsNullOrWhiteSpace(ascii))
             ascii = "fanfic";
@@ -86,7 +88,9 @@ public static class FileNameHelper
                 sb.Append(latin);
             else if (char.IsLetterOrDigit(c))
                 sb.Append(c);
-            else if (c == ' ')
+            // '_' too: callers pass names where BuildSafeFileName already turned spaces into '_',
+            // and dropping it glued all words together.
+            else if (c == ' ' || c == '_')
                 sb.Append('_');
         }
 
