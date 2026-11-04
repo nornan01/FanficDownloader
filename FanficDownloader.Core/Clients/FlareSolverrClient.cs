@@ -99,30 +99,26 @@ public class FlareSolverrClient
         }
             
     }
+    // Without a session every following request fails anyway, so stop the download here
+    // with a clear reason instead of failing later with an unrelated error.
     public async Task EnsureSessionAsync(string sessionId, CancellationToken ct)
     {
-        var payload = new
-        {
-            cmd = "sessions.create",
-            session = sessionId
-        };
-
-        var json = JsonSerializer.Serialize(payload);
-
-        await _http.PostAsync(
-            "/v1",
-            new StringContent(json, Encoding.UTF8, "application/json"),
-            ct
-        );
-
-        _logger.LogInformation("FlareSolverr session ensured: {Session}", sessionId);
+        if (!await SendSessionCommandAsync("sessions.create", sessionId, ct))
+            throw new HttpRequestException($"FlareSolverr could not create session {sessionId}");
     }
 
-    public async Task DestroySessionAsync(string sessionId, CancellationToken ct)
+    public async Task<bool> DestroySessionAsync(string sessionId, CancellationToken ct)
+    {
+        return await SendSessionCommandAsync("sessions.destroy", sessionId, ct);
+    }
+
+    // A leaked session leaves a ~150 MB Chrome profile behind in the FlareSolverr
+    // container, so a failed command must be visible in the logs, not assumed to work.
+    private async Task<bool> SendSessionCommandAsync(string cmd, string sessionId, CancellationToken ct)
     {
         var payload = new
         {
-            cmd = "sessions.destroy",
+            cmd = cmd,
             session = sessionId
         };
 
@@ -130,17 +126,49 @@ public class FlareSolverrClient
 
         try
         {
-            await _http.PostAsync(
+            var resp = await _http.PostAsync(
                 "/v1",
                 new StringContent(json, Encoding.UTF8, "application/json"),
                 ct
             );
 
-            _logger.LogInformation("FlareSolverr session destroyed: {Session}", sessionId);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                _logger.LogError(
+                    "FlareSolverr {Cmd} failed for session {Session}. Status={Status}, Body={Body}",
+                    cmd, sessionId, resp.StatusCode, body);
+                return false;
+            }
+
+            // FlareSolverr answers 200 even when the command itself failed,
+            // so the status field in the body is the authoritative result.
+            using var doc = JsonDocument.Parse(body);
+
+            if (doc.RootElement.TryGetProperty("status", out var status) &&
+                status.GetString() != "ok")
+            {
+                doc.RootElement.TryGetProperty("message", out var message);
+
+                _logger.LogError(
+                    "FlareSolverr {Cmd} reported failure for session {Session}. Status={Status}, Message={Message}",
+                    cmd, sessionId, status.GetString(), message.ValueKind == JsonValueKind.String ? message.GetString() : "");
+                return false;
+            }
+
+            _logger.LogInformation("FlareSolverr {Cmd} succeeded for session {Session}", cmd, sessionId);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _logger.LogInformation("FlareSolverr {Cmd} cancelled for session {Session}", cmd, sessionId);
+            throw;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to destroy FlareSolverr session {Session}", sessionId);
+            _logger.LogError(ex, "FlareSolverr {Cmd} failed for session {Session}", cmd, sessionId);
+            return false;
         }
     }
 }

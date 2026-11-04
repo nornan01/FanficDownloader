@@ -33,6 +33,15 @@ public class FanfictionNetSource : IFanficSource
         _logger.LogInformation("Fetching fanfic info from fanfiction.net for {Url}", url);
         await _flare.EnsureSessionAsync(sessionId, ct);
         var html = await _flare.GetAsync(url, sessionId, ct);
+
+        // GetAsync returns "" on any FlareSolverr failure; the parser would turn that
+        // into an untitled fanfic with a placeholder chapter instead of an error.
+        if (string.IsNullOrWhiteSpace(html))
+        {
+            _logger.LogError("FlareSolverr returned EMPTY HTML for {Url}", url);
+            throw new HttpRequestException($"FlareSolverr returned empty HTML for {url}");
+        }
+
         var fanfic = _parser.Parse(html, url);
         fanfic.SourceUrl = url;
         _logger.LogInformation("Parsed fanfic info for {Url}. Chapters: {ChapterCount}", url, fanfic.Chapters.Count);
