@@ -18,6 +18,10 @@ public class FicbookSource : IFanficSource
 
     private readonly FlareSolverrClient _flareSolverr;
 
+    // Pauses before each retry of a failed chapter. Growing pauses give a site that
+    // started rate-limiting time to recover; successful chapters are not slowed down.
+    private static readonly int[] ChapterRetryDelaysMs = [5_000, 15_000, 30_000];
+
     public FicbookSource(HttpClient http, FicbookParser parser, ILogger<FicbookSource> logger, FlareSolverrClient flareSolverr)
     {
         _http = http;
@@ -80,12 +84,12 @@ public class FicbookSource : IFanficSource
         progress.CompletedChapters = 0;
         var loadedChapters = 0;
         var failedChapters = new List<int>();
-        
+
         foreach (var chapter in fanfic.Chapters)
         {
             if (!string.IsNullOrEmpty(chapter.Text))
                     continue;
-            for (int attempt = 1; attempt <= 2; attempt++)
+            for (int attempt = 1; attempt <= ChapterRetryDelaysMs.Length + 1; attempt++)
             {
                 try
             {
@@ -100,6 +104,13 @@ public class FicbookSource : IFanficSource
                 var response = await SendWithFallbackAsync(request, sessionId, ct);
                 var html = await response.Content.ReadAsStringAsync(ct);
                 chapter.Text = _parser.ParseChapterText(html);
+
+                // A rate-limit or anti-bot page has no chapter text; the parser returns ""
+                // for it, which must be retried instead of saved as an empty chapter.
+                if (string.IsNullOrWhiteSpace(chapter.Text))
+                    throw new InvalidOperationException(
+                        $"Chapter {chapter.Number} page has no chapter text ({html.Length} chars of HTML), likely a rate-limit or anti-bot page");
+
                 chapter.EndNotes = _parser.ParseChapterEndNotes(html);
                 chapter.StartNotes = _parser.ParseChapterStartNotes(html);
                 loadedChapters++;
@@ -114,13 +125,15 @@ public class FicbookSource : IFanficSource
                         _logger.LogWarning(ex, "Attempt {Attempt} failed for chapter {ChapterNumber}",
                         attempt, chapter.Number);
 
-                        if (attempt == 2)
+                        if (attempt > ChapterRetryDelaysMs.Length)
                         {
+                            _logger.LogError("Chapter {ChapterNumber} failed after {Attempts} attempts, it will be empty. Url={ChapterUrl}",
+                                chapter.Number, attempt, chapter.Url);
                             failedChapters.Add(chapter.Number);
                         }
                         else
                         {
-                            await Task.Delay(Random.Shared.Next(1500, 3000), ct); 
+                            await Task.Delay(ChapterRetryDelaysMs[attempt - 1], ct);
                         }
             }
 
