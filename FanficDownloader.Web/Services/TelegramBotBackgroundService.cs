@@ -9,6 +9,7 @@ using Telegram.Bot.Exceptions;
 using FanficDownloader.Application.Services;
 using FanficDownloader.Core.Models;
 using FanficDownloader.Core.Formatting;
+using FanficDownloader.Core.Utils;
 using System.Collections.Concurrent;
 using FanficDownloader.Bot.Services;
 using FanficDownloader.Web.Services;
@@ -22,8 +23,15 @@ public class TelegramBotBackgroundService : BackgroundService
     private readonly ILogger<TelegramBotBackgroundService> _logger;
     private TelegramBotClient? _bot;
 
-    private readonly ConcurrentDictionary<long, Fanfic> _pendingFanfics = new();
+    private readonly ConcurrentDictionary<long, string> _pendingUrls = new();
     private readonly ConcurrentDictionary<long, Language> _userLanguages = new();
+
+    // Telegram limits callback data to 64 bytes, too short for a URL, so the refresh
+    // button carries a short key and the URL and format are kept here.
+    private const string RefreshCallbackPrefix = "refresh:";
+    private readonly ConcurrentDictionary<string, RefreshRequest> _refreshRequests = new();
+
+    private sealed record RefreshRequest(string Url, string Format);
 
     public TelegramBotBackgroundService(
         IConfiguration config,
@@ -108,8 +116,28 @@ public class TelegramBotBackgroundService : BackgroundService
                 return;
             }
 
+            // === REFRESH BUTTON ===
+            if (data.StartsWith(RefreshCallbackPrefix))
+            {
+                if (!_refreshRequests.TryRemove(data[RefreshCallbackPrefix.Length..], out var refresh))
+                {
+                    // Requests live in memory only, so they are gone after a bot restart.
+                    await botClient.SendMessage(
+                        chatId,
+                        T(chatId,
+                            "This button has expired. Please send the link again.",
+                            "Эта кнопка устарела. Отправь ссылку ещё раз."),
+                        cancellationToken: cancellationToken
+                    );
+                    return;
+                }
+
+                await EnqueueDownloadAsync(botClient, chatId, refresh.Url, refresh.Format, bypassCache: true, cancellationToken);
+                return;
+            }
+
             // === FORMAT BUTTONS ===
-            if (!_pendingFanfics.TryGetValue(chatId, out var pendingFanfic))
+            if (!_pendingUrls.TryGetValue(chatId, out var pendingUrl))
             {
                 await botClient.SendMessage(
                     chatId,
@@ -119,81 +147,22 @@ public class TelegramBotBackgroundService : BackgroundService
                 return;
             }
 
-            var messageUrl = pendingFanfic.SourceUrl;
-            var progress = new DownloadProgress();
-            var statusMessage = await botClient.SendMessage(
-                chatId,
-                T(chatId,
-                    "⏳ Preparing the file, it might take a few minutes...",
-                    "⏳ Готовлю файл, это может занять пару минут..."),
-                cancellationToken: cancellationToken
-            );
-
-            var position = await _queue.EnqueueWithPosition(async (ct) =>
+            var format = data switch
             {
-                using var scope = _scopeFactory.CreateScope();
-                var fanficService = scope.ServiceProvider.GetRequiredService<FanficService>();
-                using var progressCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var progressTask = ReportProgressAsync(
-                    botClient,
-                    chatId,
-                    statusMessage.MessageId,
-                    progress,
-                    progressCts.Token);
+                "format:txt" => FanficFormats.Txt,
+                "format:epub" => FanficFormats.Epub,
+                _ => null
+            };
 
-                try
-                {
-                    if (data == "format:txt")
-                        await fanficService.SendFanficAsTxtAsync(botClient, chatId, messageUrl, progress, ct);
+            if (format is null)
+            {
+                _logger.LogWarning("Unknown callback data {Data} from chat {ChatId}", data, chatId);
+                return;
+            }
 
-                    if (data == "format:epub")
-                        await fanficService.SendFanficAsEpubAsync(botClient, chatId, messageUrl, progress, ct);
+            await EnqueueDownloadAsync(botClient, chatId, pendingUrl, format, bypassCache: false, cancellationToken);
 
-                    await UpdateProgressMessageAsync(
-                        botClient,
-                        chatId,
-                        statusMessage.MessageId,
-                        T(chatId,
-                            "⏳ Preparing the file... 100% downloaded. Sending file...",
-                            "⏳ Готовлю файл... 100% загружено. Отправляю файл..."),
-                        ct);
-                }
-                catch (Exception)
-                {
-                    await UpdateProgressMessageAsync(
-                        botClient,
-                        chatId,
-                        statusMessage.MessageId,
-                        T(chatId,
-                            "❌ Download failed. Please try again later.",
-                            "❌ Не удалось скачать файл. Попробуй позже."),
-                        ct);
-                    throw;
-                }
-                finally
-                {
-                    await progressCts.CancelAsync();
-
-                    try
-                    {
-                        await progressTask;
-                    }
-                    catch (OperationCanceledException)
-                    {
-                    }
-                }
-            });
-
-            await UpdateProgressMessageAsync(
-                botClient,
-                chatId,
-                statusMessage.MessageId,
-                T(chatId,
-                    $"⏳ You're #{position} in queue. Preparing the file...",
-                    $"⏳ Ты #{position} в очереди. Готовлю файл..."),
-                cancellationToken);
-
-            _pendingFanfics.TryRemove(chatId, out _);
+            _pendingUrls.TryRemove(chatId, out _);
             return;
         }
 
@@ -276,16 +245,16 @@ public class TelegramBotBackgroundService : BackgroundService
             return;
         }
 
-        Fanfic fanfic;
-
-        try
+        // Only a local check here: the fanfic page is fetched once, by the download itself,
+        // and its description is sent as soon as the download has it.
+        bool isSupported;
+        using (var scope = _scopeFactory.CreateScope())
         {
-            using var scope = _scopeFactory.CreateScope();
             var downloadService = scope.ServiceProvider.GetRequiredService<FanficDownloadService>();
-
-            fanfic = await downloadService.GetInfoAsync(url, cancellationToken);
+            isSupported = downloadService.IsSupportedUrl(url);
         }
-        catch (NotSupportedException)
+
+        if (!isSupported)
         {
             await botClient.SendMessage(
                 chatIdMessage,
@@ -297,7 +266,7 @@ public class TelegramBotBackgroundService : BackgroundService
             return;
         }
 
-        _pendingFanfics[chatIdMessage] = fanfic;
+        _pendingUrls[chatIdMessage] = url;
 
         var keyboardFormat = new InlineKeyboardMarkup(new[]
         {
@@ -311,19 +280,152 @@ public class TelegramBotBackgroundService : BackgroundService
         await botClient.SendMessage(
             chatIdMessage,
             T(chatIdMessage,
-                "✅ Done! Choose a format below 👇",
-                "✅ Готово! Выбери формат ниже 👇"),
+                "Choose a format and I'll start downloading 👇",
+                "Выбери формат, и я начну скачивание 👇"),
             replyMarkup: keyboardFormat,
             cancellationToken: cancellationToken
         );
+    }
 
-        var tgFormatter = new FanficTelegramFormatter();
-        var infoText = tgFormatter.FormatInfoMessage(fanfic);
+    private async Task EnqueueDownloadAsync(
+        ITelegramBotClient botClient,
+        long chatId,
+        string url,
+        string format,
+        bool bypassCache,
+        CancellationToken cancellationToken)
+    {
+        var progress = new DownloadProgress
+        {
+            OnInfoReady = fanfic => SendFanficInfoAsync(botClient, chatId, fanfic, cancellationToken)
+        };
+        var statusMessage = await botClient.SendMessage(
+            chatId,
+            T(chatId,
+                "⏳ Preparing the file, it might take a few minutes...",
+                "⏳ Готовлю файл, это может занять пару минут..."),
+            cancellationToken: cancellationToken
+        );
+
+        var position = await _queue.EnqueueWithPosition(async (ct) =>
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var fanficService = scope.ServiceProvider.GetRequiredService<FanficService>();
+            using var progressCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var progressTask = ReportProgressAsync(
+                botClient,
+                chatId,
+                statusMessage.MessageId,
+                progress,
+                progressCts.Token);
+
+            DateTime? cachedAt;
+
+            try
+            {
+                cachedAt = format == FanficFormats.Epub
+                    ? await fanficService.SendFanficAsEpubAsync(botClient, chatId, url, progress, bypassCache, ct)
+                    : await fanficService.SendFanficAsTxtAsync(botClient, chatId, url, progress, bypassCache, ct);
+
+                await UpdateProgressMessageAsync(
+                    botClient,
+                    chatId,
+                    statusMessage.MessageId,
+                    T(chatId,
+                        "⏳ Preparing the file... 100% downloaded. Sending file...",
+                        "⏳ Готовлю файл... 100% загружено. Отправляю файл..."),
+                    ct);
+            }
+            catch (Exception)
+            {
+                await UpdateProgressMessageAsync(
+                    botClient,
+                    chatId,
+                    statusMessage.MessageId,
+                    T(chatId,
+                        "❌ Download failed. Please try again later.",
+                        "❌ Не удалось скачать файл. Попробуй позже."),
+                    ct);
+                throw;
+            }
+            finally
+            {
+                await progressCts.CancelAsync();
+
+                try
+                {
+                    await progressTask;
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            // Outside the try: the file is already delivered, so a failure here
+            // must not be reported to the user as a failed download.
+            if (cachedAt is { } savedAt)
+                await OfferRefreshAsync(botClient, chatId, url, format, savedAt, ct);
+        });
+
+        await UpdateProgressMessageAsync(
+            botClient,
+            chatId,
+            statusMessage.MessageId,
+            T(chatId,
+                $"⏳ You're #{position} in queue. Preparing the file...",
+                $"⏳ Ты #{position} в очереди. Готовлю файл..."),
+            cancellationToken);
+    }
+
+    // The description is a courtesy: failing to send it must not fail the download.
+    private async Task SendFanficInfoAsync(
+        ITelegramBotClient botClient,
+        long chatId,
+        Fanfic fanfic,
+        CancellationToken ct)
+    {
+        try
+        {
+            var infoText = new FanficTelegramFormatter().FormatInfoMessage(fanfic);
+            await botClient.SendMessage(chatId, infoText, cancellationToken: ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to send fanfic info to chat {ChatId}, Url={Url}", chatId, fanfic.SourceUrl);
+        }
+    }
+
+    // A cached file may miss chapters published after it was saved; let the user rebuild it.
+    private async Task OfferRefreshAsync(
+        ITelegramBotClient botClient,
+        long chatId,
+        string url,
+        string format,
+        DateTime cachedAt,
+        CancellationToken ct)
+    {
+        var key = Guid.NewGuid().ToString("N");
+        _refreshRequests[key] = new RefreshRequest(url, format);
+
+        var keyboard = new InlineKeyboardMarkup(new[]
+        {
+            new[]
+            {
+                InlineKeyboardButton.WithCallbackData(
+                    T(chatId, "🔄 Refresh", "🔄 Обновить"),
+                    RefreshCallbackPrefix + key)
+            }
+        });
+
+        var date = cachedAt.ToString("dd.MM.yyyy");
 
         await botClient.SendMessage(
-            chatIdMessage,
-            infoText,
-            cancellationToken: cancellationToken
+            chatId,
+            T(chatId,
+                $"📦 This file was saved on {date}.\nIf new chapters came out since then, press \"Refresh\" and I'll download the latest version.",
+                $"📦 Этот файл был сохранён {date}.\nЕсли с тех пор в фанфике вышли новые главы, нажми «Обновить», и я скачаю свежую версию."),
+            replyMarkup: keyboard,
+            cancellationToken: ct
         );
     }
 

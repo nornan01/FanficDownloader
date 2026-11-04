@@ -23,11 +23,13 @@ public class FanficService
         _connectionString = configuration.GetConnectionString("Postgres")!;
     }
 
-    public async Task SendFanficAsTxtAsync(
+    // Returns when the sent file was cached, or null when it was built just now.
+    public async Task<DateTime?> SendFanficAsTxtAsync(
         ITelegramBotClient bot,
         long chatId,
         string url,
         DownloadProgress progress,
+        bool bypassCache,
         CancellationToken ct)
     {
         _logger.LogInformation(
@@ -35,7 +37,7 @@ public class FanficService
             chatId, url);
 
         try{
-        var file = await _downloadService.BuildTxtAsync(url, progress, ct);
+        var file = await _downloadService.BuildTxtAsync(url, progress, bypassCache, ct);
 
         using var stream = new MemoryStream(file.Bytes);
 
@@ -66,6 +68,8 @@ public class FanficService
             cmd.Parameters.AddWithValue("url", url);
             cmd.Parameters.AddWithValue("userid", chatId);
             await cmd.ExecuteNonQueryAsync();
+
+            return file.CachedAt;
         }
         catch(Exception ex)
         {
@@ -74,11 +78,13 @@ public class FanficService
         }
     }
 
-    public async Task SendFanficAsEpubAsync(
+    // Returns when the sent file was cached, or null when it was built just now.
+    public async Task<DateTime?> SendFanficAsEpubAsync(
         ITelegramBotClient bot,
         long chatId,
         string url,
         DownloadProgress progress,
+        bool bypassCache,
         CancellationToken ct)
     {
         _logger.LogInformation(
@@ -98,7 +104,7 @@ public class FanficService
                 chatId,
                 url
             );
-            var file = await _downloadService.BuildEpubAsync(job.Url, progress, ct);
+            var file = await _downloadService.BuildEpubAsync(job.Url, progress, bypassCache, ct);
 
             job.Result = file.Bytes;
             if (job.RequesterId != chatId.ToString())
@@ -110,12 +116,12 @@ public class FanficService
                     chatId
                 );
 
-                return; 
+                return null;
             }
             if (job.Result == null)
             {
                 _logger.LogError("Job result is null! JobId={JobId}", job.Id);
-                return;
+                return null;
             }
             using var stream = new MemoryStream(job.Result!);
             var safeName = FileNameHelper.BuildHttpSafeFileName(
@@ -147,6 +153,8 @@ public class FanficService
                     safeName,
                     file.Bytes.Length,
                     url);
+
+            return file.CachedAt;
         }catch(Exception ex)
         {
             _logger.LogError(ex, "Failed to send EPUB. ChatId={ChatId}, Url={Url}", chatId, url);

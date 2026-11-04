@@ -67,8 +67,8 @@ public class DownloadController : ControllerBase
                     var progress = job?.Progress ?? new DownloadProgress();
 
                     var file = normalizedFormat == "epub"
-                        ? await downloadService.BuildEpubAsync(url, progress, queueCt)
-                        : await downloadService.BuildTxtAsync(url, progress, queueCt);
+                        ? await downloadService.BuildEpubAsync(url, progress, bypassCache: false, queueCt)
+                        : await downloadService.BuildTxtAsync(url, progress, bypassCache: false, queueCt);
 
                     _jobStore.MarkCompleted(jobId, file);
                     await using var connection = new NpgsqlConnection(_connectionString);

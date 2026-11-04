@@ -55,20 +55,7 @@ public class FanficDownloadService
             {
                 _logger.LogInformation("FicHub used for info fetch {Url}", url);
 
-                return new Fanfic
-                {
-                    Title = ficHub.Title,
-
-                    Authors = string.IsNullOrEmpty(ficHub.Author)
-                    ? new List<string>()
-                    : new List<string> { ficHub.Author },
-
-                    Description = ficHub.Description,
-
-                    SourceUrl = url,
-
-                    Chapters = new List<Chapter>()
-                };
+                return _ficHubToFanfic(ficHub, url);
             }
         }
         UrlValidator.Validate(url);
@@ -87,6 +74,40 @@ public class FanficDownloadService
         {
             _infoSemaphore.Release();
         }
+    }
+
+    private static Fanfic _ficHubToFanfic(FicHubResult ficHub, string url) => new()
+    {
+        Title = ficHub.Title,
+        Authors = string.IsNullOrEmpty(ficHub.Author)
+            ? new List<string>()
+            : new List<string> { ficHub.Author },
+        Description = ficHub.Description,
+        SourceUrl = url,
+        Chapters = new List<Chapter>()
+    };
+
+    // Local check without any network request: the link is well-formed and
+    // some source can handle it. Lets the bot answer instantly.
+    public bool IsSupportedUrl(string url)
+    {
+        try
+        {
+            UrlValidator.Validate(url);
+            _sourceManager.GetSource(url);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            _logger.LogInformation("Unsupported URL {Url}: {Reason}", url, ex.Message);
+            return false;
+        }
+    }
+
+    private async Task NotifyInfoReadyAsync(DownloadProgress progress, Fanfic fanfic)
+    {
+        if (progress.OnInfoReady is { } onInfoReady)
+            await onInfoReady(fanfic);
     }
 
     private async Task DownloadImagesAsync(
@@ -139,6 +160,7 @@ public class FanficDownloadService
             var sessionId = Guid.NewGuid().ToString();
             try{
             var fanfic = await source.GetFanficAsync(url, sessionId, ct);
+            await NotifyInfoReadyAsync(progress, fanfic);
             await source.PopulateChaptersAsync(fanfic, sessionId, progress, ct);
             await DownloadImagesAsync(fanfic, tempFiles, ct);
 
@@ -170,9 +192,9 @@ public class FanficDownloadService
         }
     }
 
-    public async Task<DownloadFileResult> BuildTxtAsync(string url, DownloadProgress progress, CancellationToken ct)
+    public async Task<DownloadFileResult> BuildTxtAsync(string url, DownloadProgress progress, bool bypassCache, CancellationToken ct)
     {
-        var cached = await _cache.GetAsync(url, FanficFormats.Txt);
+        var cached = bypassCache ? null : await _cache.GetAsync(url, FanficFormats.Txt);
 
         if (cached != null)
         {
@@ -186,7 +208,8 @@ public class FanficDownloadService
             {
                 Bytes = stream.ToArray(),
                 ContentType = "text/plain",
-                FileName = FileNameHelper.BuildSafeFileName(cached.Title, "txt")
+                FileName = FileNameHelper.BuildSafeFileName(cached.Title, "txt"),
+                CachedAt = cached.CreatedAt
             };
         }
         var downloadId = Guid.NewGuid().ToString();
@@ -221,6 +244,10 @@ public class FanficDownloadService
                         FanficFormats.Txt
                     );
             }
+            else
+            {
+                await RemoveStaleCacheEntryAsync(url, FanficFormats.Txt);
+            }
             _logger.LogInformation(
                 "TXT build completed. DownloadId={DownloadId}, Url={Url}, Size={Size}",
                 downloadId,
@@ -244,9 +271,9 @@ public class FanficDownloadService
         }
     }
 
-    public async Task<DownloadFileResult> BuildEpubAsync(string url, DownloadProgress progress, CancellationToken ct)
+    public async Task<DownloadFileResult> BuildEpubAsync(string url, DownloadProgress progress, bool bypassCache, CancellationToken ct)
     {
-        var cached = await _cache.GetAsync(url, FanficFormats.Epub);
+        var cached = bypassCache ? null : await _cache.GetAsync(url, FanficFormats.Epub);
 
         if (cached != null)
         {
@@ -260,7 +287,8 @@ public class FanficDownloadService
             {
                 Bytes = stream.ToArray(),
                 ContentType = "application/epub+zip",
-                FileName = FileNameHelper.BuildSafeFileName(cached.Title, "epub")
+                FileName = FileNameHelper.BuildSafeFileName(cached.Title, "epub"),
+                CachedAt = cached.CreatedAt
             };
         }
         _logger.LogInformation("Starting EPUB build for {Url}", url);
@@ -272,6 +300,7 @@ public class FanficDownloadService
             if (ficHub != null)
             {
                 _logger.LogInformation("FicHub used for fanfiction.net {Url}", url);
+                await NotifyInfoReadyAsync(progress, _ficHubToFanfic(ficHub, url));
                 var objectKey = _storage.BuildObjectKey(url, FanficFormats.Epub, ficHub.Title);
 
                 using var uploadStream = new MemoryStream(ficHub.Bytes);
@@ -326,6 +355,10 @@ public class FanficDownloadService
                     FanficFormats.Epub
                 );
             }
+            else
+            {
+                await RemoveStaleCacheEntryAsync(url, FanficFormats.Epub);
+            }
             return new DownloadFileResult
             {
                 Bytes = bytes,
@@ -346,6 +379,14 @@ public class FanficDownloadService
                 catch { }
             }
         }
+    }
+
+    // A fresh build of an unfinished fanfic is not cached, so an older cached copy
+    // (e.g. saved before status detection existed) must go, or later users keep getting it.
+    private async Task RemoveStaleCacheEntryAsync(string url, string format)
+    {
+        await _cache.DeleteAsync(url, format);
+        _logger.LogInformation("Unfinished fanfic is not cached; removed any old {Format} cache entry for {Url}", format, url);
     }
 
     private async Task<FicHubResult?> TryGetFicHubEpubAsync(string url, CancellationToken ct)
