@@ -49,14 +49,17 @@ public class FicbookParser
             ?? new List<string>();
     }
 
+    // null = status badge not found (markup changed); such fanfics are not cached as finished.
     private bool? ParseIsFinished(HtmlDocument doc)
-        {
-            if (doc.DocumentNode.SelectSingleNode("//div[contains(@class,'badge-status-in-progress')]") != null)
-            {
-                return false;
-            }
+    {
+        if (doc.DocumentNode.SelectSingleNode("//*[contains(@class,'ds-label-status-in-progress')]") != null)
+            return false;
+
+        if (doc.DocumentNode.SelectSingleNode("//*[contains(@class,'ds-label-status-finished')]") != null)
             return true;
-        }
+
+        return null;
+    }
     private List<string> ParseFandoms(HtmlDocument doc)
     {
         var scripts = doc.DocumentNode.SelectNodes("//script");
@@ -188,6 +191,9 @@ public class FicbookParser
             return "";
 
         var sb = new StringBuilder();
+        // Ficbook puts inline tags (<i>, <b>) straight into the text line, so they
+        // are collected into the current paragraph; only a newline ends it.
+        var paragraph = new StringBuilder();
 
         foreach (var node in content.ChildNodes)
         {
@@ -198,18 +204,22 @@ public class FicbookParser
 
                 var lines = Regex.Split(text, @"\n+");
 
-                foreach (var line in lines)
+                for (var i = 0; i < lines.Length; i++)
                 {
-                    var clean = line.Trim();
+                    if (i > 0)
+                        FlushParagraph(sb, paragraph);
 
-                    if (string.IsNullOrWhiteSpace(clean))
-                        continue;
-
-                    sb.Append($"<p>{System.Net.WebUtility.HtmlEncode(clean)}</p>\n");
+                    paragraph.Append(System.Net.WebUtility.HtmlEncode(lines[i]));
                 }
+            }
+            else if (IsInlineNode(node))
+            {
+                paragraph.Append(CleanNode(node));
             }
             else
             {
+                FlushParagraph(sb, paragraph);
+
                 var cleaned = CleanNode(node).Trim();
 
                 if (!string.IsNullOrWhiteSpace(cleaned))
@@ -217,7 +227,24 @@ public class FicbookParser
             }
         }
 
+        FlushParagraph(sb, paragraph);
+
         return sb.ToString();
+    }
+
+    private static bool IsInlineNode(HtmlNode node)
+    {
+        var name = node.Name.ToLower();
+        return name is "i" or "em" or "b" or "strong" or "span";
+    }
+
+    private static void FlushParagraph(StringBuilder sb, StringBuilder paragraph)
+    {
+        var clean = paragraph.ToString().Trim();
+        paragraph.Clear();
+
+        if (!string.IsNullOrWhiteSpace(clean))
+            sb.Append($"<p>{clean}</p>\n");
     }
     private string CleanNode(HtmlNode node)
     {
