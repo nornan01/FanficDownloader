@@ -47,6 +47,7 @@ Currently supported fanfiction sites:
 - snapetales.com  
 - fanfiction.net *(via FlareSolverr)*  
 - walkingtheplank.org  
+- archiveofourown.org *(public works, text only; direct request, with FlareSolverr fallback)*  
 
 Additional sources can be added by implementing new `IFanficSource` implementations.
 
@@ -135,12 +136,14 @@ FanficDownloader.Core
         FanfictionNetSource
         SnapetalesSource
         WalkingThePlankSource
+        Ao3Source
         SourceManager
     Parsers
         FicbookParser
         FanfictionNetParser
         SnapetalesParser
         WalkingThePlankParser
+        Ao3Parser
     Formatting
         FanficEpubFormatter
         FanficTxtFormatter

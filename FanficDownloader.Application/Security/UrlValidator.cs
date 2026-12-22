@@ -11,7 +11,8 @@ public static class UrlValidator
         "ficbook.net",
         "fanfiction.net",
         "snapetales.com",
-        "walkingtheplank.org"
+        "walkingtheplank.org",
+        "archiveofourown.org"
     };
 
     public static void Validate(string url)

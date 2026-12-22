@@ -39,6 +39,7 @@ public static class DependencyInjection
         services.AddTransient<SnapetalesParser>();
         services.AddTransient<FanfictionNetParser>();
         services.AddTransient<WalkingThePlankParser>();
+        services.AddTransient<Ao3Parser>();
 
         // FlareSolverr client
         services.AddHttpClient<FlareSolverrClient>((sp, http) =>
@@ -72,6 +73,9 @@ public static class DependencyInjection
 
         services.AddTransient<WalkingThePlankSource>();
         services.AddTransient<IFanficSource>(sp => sp.GetRequiredService<WalkingThePlankSource>());
+
+        services.AddTransient<Ao3Source>();
+        services.AddTransient<IFanficSource>(sp => sp.GetRequiredService<Ao3Source>());
         return services;
     }
 }
